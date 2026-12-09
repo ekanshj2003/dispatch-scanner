@@ -7,8 +7,10 @@ App link: https://ekanshj2003.github.io/dispatch-scanner/
 - Each packer logs in with their own name and PIN.
 - Scan with the phone camera, a USB/Bluetooth barcode gun, or by typing.
 - The camera only reads barcodes inside the white box and waits for a clear read. If a label has more than one barcode, it asks you to tap the right one and remembers your choice.
-- Duplicate AWBs are blocked.
-- If the internet drops, scans are kept on the phone and uploaded later.
+- Only AWBs starting with **F** and packet barcodes starting with **B** are accepted (change in the Sheet's **Settings** tab: *AWB must start with*, *Packet barcode must start with*; several letters like `F,VL`; empty = any).
+- Duplicate AWBs and packet barcodes are blocked – also when another phone scanned them a moment ago.
+- Every scan uploads at once. If the internet or the Sheet fails, *⏳ N uploading – Retrying…* shows under the scanner and it keeps trying by itself.
+- If the Sheet refuses a scan (for example the packet was already used on another phone), a red **Not saved – check these parcels** box stays on the Scan screen until you tap **OK, clear**.
 
 ---
 

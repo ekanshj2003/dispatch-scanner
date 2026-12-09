@@ -201,3 +201,12 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--bad);cursor:point
 tr.sel td{background:var(--bad-soft)}
 tr.selectable{cursor:pointer}
 #searchSlot #camStop{display:none}
+
+/* v20: upload status, refused scans, old script warning */
+.mini .q.err{color:var(--bad)}
+.oldbox{margin:0;padding:10px 12px;border-radius:12px;background:var(--warn-soft);color:var(--warn);font-size:13px;font-weight:600}
+.rejbox{border:2px solid var(--bad);background:var(--bad-soft);color:var(--bad);border-radius:12px;padding:10px 12px}
+.rejhead{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.rejbox ul{margin:6px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px;max-height:180px;overflow:auto}
+.rejbox li{display:flex;flex-direction:column;font-size:13px}
+.rejbox li b{font-weight:700}

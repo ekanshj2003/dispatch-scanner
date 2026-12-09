@@ -94,7 +94,12 @@
       <div class="step" id="s2"><span class="lbl">2 · Packet barcode</span><span class="val empty" id="v2">Then scan the packet</span></div>
     </div>
 
+    <p class="oldbox" id="oldBox" hidden></p>
     <div class="flash idle" id="flash" role="status" aria-live="polite"><b>Ready.</b> <span>Scan the AWB on the shipping label.</span></div>
+    <div class="rejbox" id="rejBox" hidden>
+      <div class="rejhead"><b>Not saved – check these parcels</b><button type="button" class="chip" id="rejClear">OK, clear</button></div>
+      <ul id="rejList"></ul>
+    </div>
 
     <form class="manual" id="manualForm">
       <input type="text" id="manual" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Type a code" aria-label="Type a code">
