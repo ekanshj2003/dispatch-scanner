@@ -1,4 +1,4 @@
-/* Dispatch Scan Register – app logic (v10: delete many at once, scan to search).
+/* Dispatch Scan Register – app logic (v21: no waiting after the packet scan; live upload, live duplicate check, AWB must start with F, packet with B).
    Talks to the Google Sheet script in google-sheet-script/Code.gs. */
 (function () {
   'use strict';
@@ -6,6 +6,7 @@
   /* ================= basics ================= */
   // Flipkart / Meesho order connection is switched off for now. Set to true to bring it back.
   const PORTALS = false;
+  const NEED_V = 20;                                   // Code.gs version this app needs
   const $ = id => document.getElementById(id);
   const today = () => new Date().toLocaleDateString('en-CA');
   const dayOffset = n => { const d = new Date(); d.setDate(d.getDate() - n); return d.toLocaleDateString('en-CA'); };
@@ -32,9 +33,11 @@
   let todayRows = [], viewRows = [], viewDay = today();
   let pendingOrder = null, pendingAgain = false;     // pendingAgain: this AWB was cancelled earlier and goes out again
   // Every AWB / packet code ever saved (code -> date). Kept on the phone so a repeat is blocked instantly.
-  let used = store.get('used', { a: {}, p: {}, ts: 0 });
-  used.c = used.c || {}; used.cr = used.cr || {}; used.ets = used.ets || 0;   // cr = cancel reason per AWB     // c = cancelled AWBs, ets = last change seen
-  let cfg2 = store.get('settings', { meeshoCouriers: ['Valmo', 'Delhivery', 'Shadowfax', 'Xpressbees', 'Ecom Express', 'DTDC'], flipkartCouriers: ['Ekart', 'Delhivery', 'Shadowfax', 'Xpressbees'], uniquePacket: true });
+  let used = store.get('used', { a: {}, p: {} });
+  used.c = used.c || {}; used.cr = used.cr || {};
+  if (used.sv !== NEED_V) used = { a: {}, p: {}, sv: NEED_V, row: 0, gen: '' };      // new list format: load it again
+  let cfg2 = store.get('settings', { meeshoCouriers: ['Valmo', 'Delhivery', 'Shadowfax', 'Xpressbees', 'Ecom Express', 'DTDC'], flipkartCouriers: ['Ekart', 'Delhivery', 'Shadowfax', 'Xpressbees'], uniquePacket: true, awbPrefix: ['F'], packetPrefix: ['B'] });
+  if (!cfg2.awbPrefix) cfg2.awbPrefix = ['F']; if (!cfg2.packetPrefix) cfg2.packetPrefix = ['B'];
   let courier = store.get('courier', '');
   let step = 1, pendingAwb = '', labelCodes = new Set(), busy = false, online = null;
 
@@ -43,15 +46,26 @@
     if (!url) throw Object.assign(new Error('This device is not connected to the Google Sheet.'), { server: true });
     const body = Object.assign({ token }, params);
     let res;
-    if (method === 'GET') {
-      const u = new URL(url);
-      Object.entries(body).forEach(([k, v]) => u.searchParams.set(k, v));
-      res = await fetch(u.toString());
-    } else {
-      res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), (opts && opts.timeout) || 30000);
+    try {
+      if (method === 'GET') {
+        const u = new URL(url);
+        Object.entries(body).forEach(([k, v]) => u.searchParams.set(k, v));
+        res = await fetch(u.toString(), { signal: ctl.signal });
+      } else {
+        res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal: ctl.signal });
+      }
+    } catch (err) { throw new Error(err.name === 'AbortError' ? 'Sheet is slow to answer' : 'No internet'); }
+    finally { clearTimeout(timer); }
+    if (!res.ok) throw Object.assign(new Error('Google Sheet replied ' + res.status), { retry: true });
+    const text = await res.text();
+    let j;
+    try { j = JSON.parse(text); }
+    catch (e) {                                                  // Google sent an error page instead of data
+      const m = text.match(/<title>([^<]*)<\/title>/i) || text.match(/TypeError[^<]*|ReferenceError[^<]*|Exception[^<]*/);
+      throw Object.assign(new Error('Google Sheet error' + (m ? ': ' + (m[1] || m[0]).trim().slice(0, 100) : '')), { retry: true });
     }
-    if (!res.ok) throw new Error('Sheet replied ' + res.status);
-    const j = await res.json();
+    if (j.busy) throw Object.assign(new Error(j.error || 'Sheet is busy'), { retry: true });
     if (j.auth && !(opts && opts.noLogout)) { logout(j.error); throw Object.assign(new Error(j.error), { server: true }); }
     if (!j.ok && !j.dup) throw Object.assign(new Error(j.error || 'Sheet error'), { server: true });
     return j;
@@ -85,7 +99,7 @@
     go('scan');
     buildOrders(store.get('orders', [])); ordersLoaded = false;
     renderCouriers(); fillMfCouriers();
-    loadSettings(); loadUsed(); loadCancelled(); if (PORTALS) { loadProducts(); loadOrders(); } loadToday().then(syncQueue);
+    checkServer(); loadSettings(); loadUsed(); loadCancelled(); if (PORTALS) { loadProducts(); loadOrders(); } loadToday().then(syncQueue);
     getDetector().catch(() => {});
     maybeAutoStartCam();
   }
@@ -102,7 +116,7 @@
     try {
       const r = await fetch(u + '?action=ping'); const j = await r.json();
       if (!j.ok || j.app !== 'dispatch-scanner') throw new Error('That link is not the dispatch script.');
-      if (!(j.v >= 7)) throw new Error('Paste the new Code.gs and deploy a new version.');
+      if (!(j.v >= NEED_V)) throw new Error('The Sheet has an old script (v' + (j.v || '?') + '). Paste the new Code.gs, run setup, and deploy a new version.');
       url = u; store.set('url', url);
       $('dMsg').className = 'msg ok'; $('dMsg').textContent = 'Connected. Now log in.';
       $('devDot').className = 'dot on'; $('devState').textContent = 'Device connected to Google Sheet';
@@ -245,12 +259,12 @@
     pendingAwb = code; pendingOrder = null; pendingAgain = true; step = 2;
     labelCodes = new Set(recentCodes()); labelCodes.add(code);
     renderSteps();
-    flash('warn', '↻ Dispatching again · AWB ' + code, why + ' ' + fmtDay(used.c[code]) + '. Now scan the packet barcode.');
+    flash('warn', '↻ Dispatching again · AWB ' + code, why + ' ' + fmtDay(used.c[U(code)]) + '. Now scan the packet barcode.');
   }
   function askAgain(code, why) {
     if (picking) return;
     picking = true;
-    $('pickTitle').textContent = 'AWB ' + code + ' was cancelled ' + fmtDay(used.c[code]) + ' (' + why + '). Dispatch it again?';
+    $('pickTitle').textContent = 'AWB ' + code + ' was cancelled ' + fmtDay(used.c[U(code)]) + ' (' + why + '). Dispatch it again?';
     $('pickList').innerHTML = '<button type="button" data-yes="1" style="font-family:inherit">Yes, dispatch again<small>Saved as a new dispatch today</small></button>' +
       '<button type="button" data-none="1" style="font-family:inherit"><small>No, keep it cancelled</small></button>';
     $('pickList').onclick = e => {
@@ -266,22 +280,27 @@
 
   /* ================= saving a scan ================= */
   const fmtDay = d => d === today() ? 'today' : d ? 'on ' + d.split('-').reverse().join('-') : 'before';
-  const usedAwbDay = c => used.a[c] || (queue.find(r => r.awb === c) || {}).date || (todayRows.find(r => r.awb === c) || {}).date || '';
-  const usedPktDay = c => used.p[c] || (queue.find(r => r.packet === c) || {}).date || (todayRows.find(r => r.packet === c && r.status !== 'Cancelled') || {}).date || '';
+  const U = c => String(c || '').trim().toUpperCase();
+  const usedAwbDay = c => used.a[U(c)] || (queue.find(r => U(r.awb) === U(c)) || {}).date || (todayRows.find(r => U(r.awb) === U(c)) || {}).date || '';
+  const usedPktDay = c => used.p[U(c)] || (queue.find(r => U(r.packet) === U(c)) || {}).date || (todayRows.find(r => U(r.packet) === U(c) && r.status !== 'Cancelled') || {}).date || '';
+  const okPrefix = (code, list) => !list || !list.length || list.some(p => U(code).indexOf(U(p)) === 0);
+  const isAwbCode = c => okPrefix(c, cfg2.awbPrefix), isPktCode = c => okPrefix(c, cfg2.packetPrefix);
+  const prefixText = list => (list || []).join(' or ');
   // Apply a delete / cancel / undo to the phone's list of used codes.
   function applyEvent(ev) {
     if (!ev || !ev.awb) return;
-    const k = ev.awb, af = ev.after || {};
-    if ((ev.type === 'deleted' || ev.type === 'cancelled') && ev.packet) delete used.p[ev.packet];
-    if (ev.type === 'uncancelled' && ev.packet) used.p[ev.packet] = ev.date || ev.at;
+    used.c = used.c || {}; used.cr = used.cr || {};
+    const k = U(ev.awb), af = ev.after || {}, pk = U(ev.packet);
+    if ((ev.type === 'deleted' || ev.type === 'cancelled') && pk) delete used.p[pk];
+    if (ev.type === 'uncancelled' && pk) used.p[pk] = ev.date || ev.at;
     const state = af.s || (ev.type === 'deleted' ? 'none' : ev.type === 'cancelled' ? 'cancelled' : 'active');
     if (state === 'none') { delete used.a[k]; delete used.c[k]; delete used.cr[k]; }
-    else if (state === 'active') { used.a[k] = af.d || used.a[k] || ev.date || ev.at; if (af.p) used.p[af.p] = af.d || ev.at; delete used.c[k]; delete used.cr[k]; }
+    else if (state === 'active') { used.a[k] = af.d || used.a[k] || ev.date || ev.at; if (af.p) used.p[U(af.p)] = af.d || ev.at; delete used.c[k]; delete used.cr[k]; }
     else { used.a[k] = used.a[k] || af.d || ev.date || ev.at; used.c[k] = af.at || ev.at || today(); used.cr[k] = af.r || ev.reason || ''; }
   }
   const knownAwb = c => !!usedAwbDay(c);
   function markUsed(rec) {
-    used.a[rec.awb] = rec.date; used.p[rec.packet] = rec.date; delete used.c[rec.awb]; delete used.cr[rec.awb];
+    used.a[U(rec.awb)] = rec.date; used.p[U(rec.packet)] = rec.date; delete used.c[U(rec.awb)]; delete used.cr[U(rec.awb)];
     store.set('used', used);
   }
 
@@ -294,12 +313,17 @@
     try {
       if (step === 1) {
         const aDay = usedAwbDay(code), pDay = usedPktDay(code);
-        if (aDay && used.c[code]) {
-          const why = used.cr[code] || 'Cancelled';
+        if (aDay && used.c[U(code)]) {
+          const why = used.cr[U(code)] || 'Cancelled';
           if (/pick/i.test(why)) { startAgain(code, why); beep(true); pulse(true); return; }       // not picked up: just scan again
           askAgain(code, why); return;                                                          // other reasons: ask first
         }
         if (aDay) { flash('bad', '✗ AWB ' + code + ' already scanned', 'It was dispatched ' + fmtDay(aDay) + '. An AWB can be scanned only once.'); beep(false); pulse(false); return; }
+        if (!isAwbCode(code)) {
+          if (isPktCode(code)) flash('bad', '✗ That is a packet barcode', 'Scan the AWB first (it starts with ' + prefixText(cfg2.awbPrefix) + ').');
+          else flash('bad', '✗ Not an AWB: ' + code, 'The AWB must start with ' + prefixText(cfg2.awbPrefix) + '.');
+          beep(false); pulse(false); return;
+        }
         if (pDay || products[code]) { flash('bad', '✗ That is a packet barcode', (pDay ? 'Already used ' + fmtDay(pDay) + '. ' : '') + 'Scan the AWB on the shipping label first.'); beep(false); pulse(false); return; }
         const ord = findOrder(code);
         if (ord) setPlatform(ord.p); else if (/^FMP/i.test(code)) setPlatform('Flipkart');
@@ -307,16 +331,31 @@
         pendingAwb = code; pendingOrder = ord; step = 2;
         labelCodes = new Set(recentCodes()); labelCodes.add(code);
         renderSteps();
+        liveCheck(code);
         if (ord) flash('idle', 'Pack: ' + orderLabel(ord), 'Order ' + ord.oid + '. Now scan the packet barcode.');
         else if (ordersLoaded && syncInfo && syncInfo.flipkart && platform === 'Flipkart') flash('warn', 'AWB ' + code + ' is not in your Flipkart orders', 'Not synced yet, cancelled, or wrong label. Scan the packet to save anyway.');
         else flash('idle', 'AWB ' + code, 'Now scan the barcode on the packet.');
         beep(true); pulse(true);
       } else {
         if (code === pendingAwb) { flash('warn', 'That is the same AWB.', 'Scan the barcode on the packet now.'); beep(false); return; }
+        if (!isPktCode(code)) {
+          if (isAwbCode(code)) flash('bad', '✗ That is an AWB, not a packet', 'Scan the packet barcode (it starts with ' + prefixText(cfg2.packetPrefix) + ').');
+          else flash('bad', '✗ Not a packet barcode: ' + code, 'The packet barcode must start with ' + prefixText(cfg2.packetPrefix) + '.');
+          beep(false); pulse(false); return;
+        }
         const aDay2 = usedAwbDay(code);
         if (aDay2) { flash('bad', '✗ That is an AWB, not a packet', 'AWB ' + code + ' was used ' + fmtDay(aDay2) + '. Scan the barcode on the packet.'); beep(false); pulse(false); return; }
         const pDay2 = cfg2.uniquePacket ? usedPktDay(code) : '';
         if (pDay2) { flash('bad', '✗ Packet barcode already used', code + ' was scanned ' + fmtDay(pDay2) + '. Each packet barcode can be used only once.'); beep(false); pulse(false); return; }
+        // the Sheet's answer about this AWB, if it has already come back (never wait – the upload checks again)
+        const chk = (checks[U(pendingAwb)] || {}).res;
+        if (chk && chk.awb && chk.awb.used && !used.c[U(pendingAwb)]) {
+          const e = chk.awb, a = pendingAwb;
+          used.a[U(a)] = e.date || today(); store.set('used', used);
+          step = 1; pendingAwb = ''; pendingOrder = null; pendingAgain = false; labelCodes = new Set(); renderSteps();
+          flash('bad', '✗ AWB ' + a + (e.asPacket ? ' is an old packet barcode' : ' already scanned') + ' – not saved', 'Scanned ' + fmtDay(e.date) + ' ' + (e.time || '').slice(0, 5) + ' by ' + (e.by || '?') + '. Scan the next AWB.');
+          beep(false); pulse(false); return;
+        }
         const ord = pendingOrder, pSku = skus[code] || '';
         const want = ord ? ord.items.map(i => i.sku).filter(Boolean) : [];
         if (ord && pSku && want.length && !want.includes(pSku)) {        // wrong product: do not save, stay on this parcel
@@ -381,7 +420,7 @@
 
   function choose(cands) {
     if (step === 1) {
-      let list = cands.filter(c => awbLike(c.code));
+      let list = cands.filter(c => awbLike(c.code) && isAwbCode(c.code));
       const notIgnored = list.filter(c => !learned.ign[sig(c.code)]);
       if (notIgnored.length) list = notIgnored;
       const preferred = list.filter(c => learned.awb[sig(c.code)]);
@@ -392,7 +431,7 @@
     }
     const prod = cands.find(c => products[c.code]);
     if (prod) return prod.code;
-    const list = cands.filter(c => c.code !== pendingAwb && !labelCodes.has(c.code) && !isOrderId(c.code) && !learned.awb[sig(c.code)] && !knownAwb(c.code));
+    const list = cands.filter(c => isPktCode(c.code) && c.code !== pendingAwb && !labelCodes.has(c.code) && !isOrderId(c.code) && !learned.awb[sig(c.code)] && !knownAwb(c.code));
     if (list.length === 1) return list[0].code;
     if (list.length > 1) openPick(list);
     return null;
@@ -720,7 +759,7 @@
     const tw = queue.filter(q => q.date === today());
     const t = tally(tw.concat(todayRows).filter(r => r.status !== 'Cancelled'));
     setText($('mAll'), t.fk + t.ms); setText($('mFk'), t.fk); setText($('mMs'), t.ms);
-    $('mQ').hidden = !queue.length || online !== false; setText($('mQ'), queue.length + ' waiting to upload');
+
 
     // Today / chosen day
     const day = viewDay, isToday = day === today();
@@ -807,14 +846,47 @@
   async function loadUsed() {
     if (usedLoading || !token) return; usedLoading = true;
     try {
-      let j = await api('GET', { action: 'used', since: used.ts || 0, esince: used.ets || 0 });
-      if (j.v && used.sv !== j.v) { used.ts = 0; used.ets = 0; used.sv = j.v; j = await api('GET', { action: 'used', since: 0, esince: 0 }); }
-      if (j.full) { used.a = {}; used.p = {}; used.c = {}; queue.forEach(r => { used.a[r.awb] = r.date; used.p[r.packet] = r.date; }); }
-      Object.assign(used.a, j.awbs || {}); Object.assign(used.p, j.packets || {}); Object.assign(used.c, j.cancelled || {}); Object.assign(used.cr, j.reasons || {});
-      (j.live || []).forEach(k => { delete used.c[k]; delete used.cr[k]; });
-      (j.events || []).sort((x, y) => x.t - y.t).forEach(applyEvent);
-      used.ts = j.latest || used.ts; used.ets = j.elatest || used.ets; store.set('used', used);
+      const j = await api('GET', { action: 'used', row: used.row || 0, gen: used.gen || '' });
+      if (!(j.v >= NEED_V)) { oldServer(j.v); return; }
+      if (j.full) {
+        used.a = {}; used.p = {}; used.c = {}; used.cr = {};
+        queue.forEach(r => { used.a[U(r.awb)] = r.date; used.p[U(r.packet)] = r.date; });
+        Object.assign(used.c, j.cancelled || {}); Object.assign(used.cr, j.reasons || {});
+      }
+      Object.assign(used.a, j.awbs || {}); Object.assign(used.p, j.packets || {});
+      Object.keys(j.awbs || {}).forEach(k => { delete used.c[k]; delete used.cr[k]; });
+      used.row = j.row; used.gen = j.gen; used.sv = NEED_V; store.set('used', used);
     } catch (err) {} finally { usedLoading = false; }
+  }
+  async function checkServer() {
+    try { const r = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=ping'); const j = await r.json(); if (!(j.v >= NEED_V)) oldServer(j.v); else $('oldBox').hidden = true; } catch (e) {}
+  }
+  function oldServer(v) {
+    $('oldBox').hidden = false;
+    setText($('oldBox'), '⚠ The Google Sheet still has an old script' + (v ? ' (v' + v + ')' : '') + '. Admin: paste the new Code.gs, run setup and deploy a new version. Until then repeats may not be caught.');
+  }
+
+  // Ask the Sheet about the AWB while the packer picks up the packet (catches repeats from other phones).
+  const checks = {};
+  function liveCheck(awb) {
+    const k = U(awb);
+    if (!token || !url) return;
+    const p = api('GET', { action: 'check', awb }, { timeout: 8000 }).then(j => (checks[k].res = j)).catch(() => (checks[k].res = null));
+    checks[k] = { p, res: undefined };
+    p.then(j => {                                                  // answer came before the packet was scanned
+      if (j && j.awb && j.awb.used && step === 2 && U(pendingAwb) === k && !used.c[k]) {
+        const e = j.awb;
+        used.a[k] = e.date || today(); store.set('used', used);
+        step = 1; pendingAwb = ''; pendingOrder = null; pendingAgain = false; labelCodes = new Set(); renderSteps();
+        flash('bad', '✗ AWB ' + awb + (e.asPacket ? ' is an old packet barcode' : ' already scanned'), 'Scanned ' + fmtDay(e.date) + ' ' + (e.time || '').slice(0, 5) + ' by ' + (e.by || '?') + '. Not saved – scan the next AWB.');
+        beep(false); pulse(false);
+      }
+    });
+  }
+  async function waitCheck(awb, ms) {
+    const c = checks[U(awb)]; if (!c) return null;
+    if (c.res !== undefined) return c.res;
+    return Promise.race([c.p.then(() => c.res), new Promise(ok => setTimeout(() => ok(null), ms))]);
   }
 
   async function loadToday() {
@@ -823,7 +895,7 @@
       const j = await api('GET', { action: 'list', date: today() });
       todayRows = (j.rows || []).sort((a, b) => (b.ts || 0) - (a.ts || 0));
       if (viewDay === today()) viewRows = todayRows;
-      setConn('on');
+      if (!queue.length) setConn('on');
     } catch (err) { if (!err.server) setConn('off'); }
     render();
   }
@@ -840,38 +912,82 @@
       store.set('products', products); store.set('skus', skus); render();
     } catch (err) {}
   }
-  let syncing = false;
+
+  /* Upload: every scan is sent at once. Up to 25 waiting scans go in one request.
+     If the internet or the Sheet fails, it tries again after 3, 6, 12… seconds (max 30). */
+  let syncing = false, retryTimer = 0, retryWait = 3000, lastUpErr = '';
+  let rejected = store.get('rejected', []);                        // scans the Sheet refused – shown until dismissed
+  function scheduleRetry() {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(syncQueue, retryWait);
+    retryWait = Math.min(retryWait * 2, 30000);
+  }
+  function dupText(r, rec) {
+    const e = r.existing || {};
+    const what = r.kind === 'packet' ? 'Packet ' + rec.packet + ' already used' : r.kind === 'packet-as-awb' ? 'Packet ' + rec.packet + ' is an old AWB'
+      : r.kind === 'awb-as-packet' ? 'AWB ' + rec.awb + ' is an old packet barcode' : 'AWB ' + rec.awb + ' already scanned';
+    return { title: what + ' – NOT saved', sub: 'Already in the Sheet: ' + (e.date || '') + ' ' + (e.time || '').slice(0, 5) + ' · ' + (e.by || '') + (r.kind === 'packet' ? ' · AWB ' + (e.awb || '') : '') };
+  }
+  function refuse(rec, title, sub) {
+    // undo what this scan marked as used, so the right packet can be scanned for this AWB
+    if (used.a[U(rec.awb)] === rec.date && !todayRows.some(r => U(r.awb) === U(rec.awb))) delete used.a[U(rec.awb)];
+    if (used.p[U(rec.packet)] === rec.date && !todayRows.some(r => U(r.packet) === U(rec.packet))) delete used.p[U(rec.packet)];
+    store.set('used', used);
+    rejected.unshift({ awb: rec.awb, packet: rec.packet, title, sub, at: fmtTime(Date.now()) }); rejected = rejected.slice(0, 20); store.set('rejected', rejected);
+    flash('bad', '✗ ' + title, sub); beep(false); pulse(false);
+    if (navigator.vibrate) navigator.vibrate([400, 150, 400]);
+    renderRejected();
+  }
+  function renderRejected() {
+    $('rejBox').hidden = !rejected.length;
+    setHTML($('rejList'), rejected.map((r, i) => `<li><b>${esc(r.title)}</b><span>${esc(r.sub)} · ${esc(r.at)}</span></li>`).join(''));
+  }
+  $('rejClear').onclick = () => { rejected = []; store.set('rejected', rejected); renderRejected(); };
+
   async function syncQueue() {
-    if (syncing || !queue.length || !token) return;
-    syncing = true;
+    if (syncing || !queue.length || !token) { renderUp(); return; }
+    syncing = true; clearTimeout(retryTimer);
     try {
       while (queue.length) {
-        const rec = queue[0];
+        const batch = queue.slice(0, 25);
         let j;
-        try { j = await api('POST', { action: 'add', rec }); }
+        try { j = await api('POST', { action: 'addMany', recs: batch }); }
         catch (err) {
-          if (!err.server) { setConn('off'); break; }           // no internet: keep it, try later
-          queue.shift(); store.set('queue', queue);              // the Sheet refused it: tell the packer
-          flash('bad', 'Not saved · ' + rec.awb, err.message); beep(false);
-          continue;
+          if (err.server && !err.retry) {                         // the Sheet refused the whole request (old script?)
+            lastUpErr = err.message;
+          } else lastUpErr = err.message || 'No internet';
+          setConn(navigator.onLine === false || /internet/i.test(lastUpErr) ? 'off' : 'q');
+          scheduleRetry();
+          break;
         }
-        queue.shift(); store.set('queue', queue);
-        if (j.dup) {
-          const e = j.existing || {};
-          const what = j.kind === 'awb' && e.status === 'Cancelled' ? 'AWB ' + rec.awb + ' was cancelled earlier' : j.kind === 'packet' ? 'Packet ' + rec.packet + ' already used' : j.kind === 'packet-as-awb' ? 'Packet ' + rec.packet + ' is an old AWB' : j.kind === 'awb-as-packet' ? 'AWB ' + rec.awb + ' is an old packet code' : 'AWB ' + rec.awb + ' already scanned';
-          flash('bad', '✗ ' + what + ' – not saved', 'Found in the Sheet: ' + (e.date || '') + ' ' + (e.time || '') + ' · ' + (e.by || '') + '. Check this parcel.');
-          beep(false); pulse(false);
-        } else {
-          todayRows = todayRows.filter(r => !(r.awb === rec.awb && Number(r.ts) === Number(rec.ts)));
-          todayRows.unshift(j.row || rec);
-          setConn('on');
-        }
+        retryWait = 3000; lastUpErr = '';
+        const results = j.results || [];
+        batch.forEach((rec, i) => {
+          const r = results[i] || {};
+          queue = queue.filter(q => !(q.awb === rec.awb && q.ts === rec.ts));
+          if (r.ok) {
+            todayRows = todayRows.filter(x => !(x.awb === rec.awb && Number(x.ts) === Number(rec.ts)));
+            if (r.row && r.row.date === today()) todayRows.unshift(r.row);
+          } else if (r.dup) { const t = dupText(r, rec); refuse(rec, t.title, t.sub); }
+          else refuse(rec, 'Not saved · ' + rec.awb, r.error || 'The Sheet refused it.');
+        });
+        store.set('queue', queue);
+        setConn('on');
         render();
       }
-    } finally { syncing = false; render(); }
+    } finally { syncing = false; render(); renderUp(); }
   }
-  window.addEventListener('online', syncQueue);
-  setInterval(() => { if (!document.hidden && token && !$('app').hidden) { syncQueue(); loadUsed(); if (!busy) loadToday(); } }, 25000);
+  function renderUp() {
+    const n = queue.length;
+    $('mQ').hidden = !n;
+    setText($('mQ'), n ? '⏳ ' + n + ' uploading' + (lastUpErr ? ' – ' + lastUpErr + '. Retrying…' : '…') : '');
+    $('mQ').classList.toggle('err', !!lastUpErr);
+    if (!n && online !== false) setConn('on'); else if (n) setConn(lastUpErr ? (online === false ? 'off' : 'q') : 'q');
+  }
+  window.addEventListener('online', () => { retryWait = 3000; syncQueue(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && token) { retryWait = 3000; syncQueue(); loadUsed(); } });
+  setInterval(() => { if (!document.hidden && token && !$('app').hidden) loadUsed(); }, 10000);
+  setInterval(() => { if (!document.hidden && token && !$('app').hidden) { syncQueue(); if (!busy) loadToday(); } }, 25000);
   setInterval(() => { if (PORTALS && !document.hidden && token && !$('app').hidden) loadOrders(); }, 120000);
   $('syncBtn').onclick = async e => {
     e.stopPropagation(); const b = $('syncBtn'); b.disabled = true; $('syncLine').textContent = 'Syncing with Flipkart…';
@@ -968,12 +1084,12 @@
       const viaPkt = [todayRows, viewRows].flat().find(r => r.packet === code && r.status !== 'Cancelled');
       const awb = usedAwbDay(code) ? code : viaPkt ? viaPkt.awb : code;
       if (queue.some(r => r.awb === awb)) { cflash('warn', 'Still uploading ' + awb, 'Wait a few seconds, then scan again.'); beep(false); syncQueue(); return; }
-      if (used.c[awb]) { cflash('warn', 'AWB ' + awb + ' is already cancelled', 'Cancelled ' + fmtDay(used.c[awb]) + '. To send it again, scan it on the Scan tab.'); beep(false); return; }
+      if (used.c[U(awb)]) { cflash('warn', 'AWB ' + awb + ' is already cancelled', 'Cancelled ' + fmtDay(used.c[U(awb)]) + '. To send it again, scan it on the Scan tab.'); beep(false); return; }
       cflash('idle', 'Cancelling ' + awb + '…', why || reason);
       let j;
       try { j = await api('POST', { action: 'cancel', awb, reason: why || reason }); }
       catch (err) {
-        if (err.server) { cflash('bad', '✗ ' + err.message, used.p[code] && !viaPkt ? 'That looks like a packet barcode. Scan the AWB.' : 'Check the AWB and try again.'); }
+        if (err.server) { cflash('bad', '✗ ' + err.message, used.p[U(code)] && !viaPkt ? 'That looks like a packet barcode. Scan the AWB.' : 'Check the AWB and try again.'); }
         else cflash('bad', '✗ No internet. Not cancelled.', 'Connect and scan the AWB again.');
         beep(false); pulse(false); return;
       }
@@ -1238,7 +1354,7 @@
 
   /* ================= start ================= */
   $('day').value = today(); $('from').value = today(); $('to').value = today();
-  renderSteps(); render();
+  renderSteps(); render(); renderRejected();
   if (url && token && user) {
     showApp();
     api('GET', { action: 'me' }).then(j => { if (j.user) { user = j.user; store.set('user', user); $('userName').textContent = user.name; } }).catch(() => {});

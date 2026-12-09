@@ -2,7 +2,7 @@
    Lets Android install the app and open it without internet.
    App files are fetched fresh when online (so updates show at once) and from the saved copy when offline.
    Google Sheet requests are never cached. */
-const CACHE = 'dsr-v7';
+const CACHE = 'dsr-v21';
 const SHELL = ['./', './index.html', './app.js', './style.css', './manifest.json', './icon-192.png', './icon-512.png', './icon.svg'];
 
 self.addEventListener('install', e => {
