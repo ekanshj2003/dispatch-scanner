@@ -14,8 +14,10 @@ const XHEAD = ['Cancelled At', 'Cancelled By', 'Cancel Reason', 'Date', 'Time', 
 const CHEAD = ['When', 'Type', 'AWB', 'Packet', 'By', 'Reason', 'Row'];
 const MHEAD = ['Date', 'Time', 'Platform', 'Courier', 'Page', 'Uploaded By', 'Parcels Scanned', 'File', 'Link'];
 const SETTING_DEFAULTS = [
-  ['AWB must start with', 'F', 'Only AWBs starting with this are accepted. Several: F,VL. Empty = any.'],
-  ['Packet barcode must start with', 'B', 'Only packet barcodes starting with this are accepted. Several: B,P. Empty = any.'],
+  ['AWB formats', 'FMPC##########=Flipkart, FMPP##########=Flipkart, SF##########@@@=Meesho Shadowfax, ###############=Meesho Xpressbees, ################=Meesho Delhivery',
+    'Only AWBs in one of these shapes are saved. # = digit, @ = capital letter, ? = letter or digit. "=Meesho Shadowfax" sets platform and delivery partner by itself. Empty = any.'],
+  ['Packet formats', 'BWTSB#@#########, GPNSB#@#########, TJHIN@@########',
+    'Only packet barcodes in one of these shapes are saved (stops misread codes). Same signs as above. Empty = any.'],
   ['Packet barcode used only once', 'YES', 'YES = a packet barcode can be scanned only once.'],
   ['Meesho delivery partners', 'Valmo, Delhivery, Shadowfax, Xpressbees, Ecom Express, DTDC', 'Comma separated.'],
   ['Flipkart delivery partners', 'Ekart, Delhivery, Shadowfax, Xpressbees', 'Comma separated.'],
@@ -39,6 +41,8 @@ function setup() {
   s.getRange('B:B').setNumberFormat('@');
   const have = s.getLastRow() > 1 ? s.getRange(2, 1, s.getLastRow() - 1, 1).getValues().map(r => String(r[0]).trim()) : [];
   SETTING_DEFAULTS.forEach(r => { if (!have.includes(r[0])) s.appendRow(r); });
+  // the older "must start with" rows are replaced by the formats above
+  for (let i = have.length - 1; i >= 0; i--) if (/must start with$/.test(have[i])) s.deleteRow(i + 2);
   // move rows still marked Cancelled inside Dispatch (very old versions) to the Cancelled tab
   const moved = moveOldCancelled();
   // old background jobs (Flipkart / stock link) are not used by this version
@@ -179,8 +183,8 @@ function settings() {
   if (n > 1) sh.getRange(2, 1, n - 1, 2).getDisplayValues().forEach(r => { if (String(r[0]).trim()) m[String(r[0]).trim()] = String(r[1]).trim(); });
   const list = v => String(v || '').split(/[,\n]/).map(x => x.trim()).filter(Boolean);
   const s = {
-    awbPrefix: list(m['AWB must start with']).map(x => x.toUpperCase()),
-    packetPrefix: list(m['Packet barcode must start with']).map(x => x.toUpperCase()),
+    awbFormats: formats(m['AWB formats']),
+    packetFormats: formats(m['Packet formats']),
     uniquePacket: String(m['Packet barcode used only once']).toUpperCase() !== 'NO',
     meeshoCouriers: list(m['Meesho delivery partners']),
     flipkartCouriers: list(m['Flipkart delivery partners']),
@@ -189,7 +193,16 @@ function settings() {
   c.put('settings', JSON.stringify(s), 60);
   return s;
 }
-const starts = (code, list) => !list.length || list.some(p => code.toUpperCase().indexOf(p) === 0);
+// "FMPC##########=Flipkart, SF##########@@@=Meesho Shadowfax" -> [{mask, platform, courier}]
+function formats(text) {
+  return String(text || '').split(/[,\n]/).map(x => x.trim()).filter(Boolean).map(x => {
+    const i = x.indexOf('='), mask = (i < 0 ? x : x.slice(0, i)).trim().toUpperCase(), label = i < 0 ? '' : x.slice(i + 1).trim();
+    const w = label.split(/\s+/), platform = /^meesho$/i.test(w[0]) ? 'Meesho' : /^flipkart$/i.test(w[0]) ? 'Flipkart' : '';
+    return { mask, platform, courier: platform ? w.slice(1).join(' ') : '' };
+  }).filter(f => f.mask);
+}
+function maskRe(mask) { return new RegExp('^' + mask.split('').map(ch => ch === '#' ? '\\d' : ch === '@' ? '[A-Z]' : ch === '?' ? '[A-Z0-9]' : ch.replace(/[.*+^${}()|[\]\\\/-]/g, '\\$&')).join('') + '$'); }
+function matchFormat(code, list) { if (!list.length) return { mask: '*' }; return list.find(f => maskRe(f.mask).test(code)) || null; }
 
 /* ================= reading rows ================= */
 function txt(v, kind) {
@@ -303,8 +316,11 @@ function addScans(recs, me) {
     const A = awb.toUpperCase(), P = packet.toUpperCase();
     const base = { awb, ts };
     if (!awb || !packet) return results.push(Object.assign(base, { ok: false, error: 'AWB or packet barcode missing.' }));
-    if (!starts(awb, set.awbPrefix)) return results.push(Object.assign(base, { ok: false, bad: 'prefix', error: 'AWB ' + awb + ' does not start with ' + set.awbPrefix.join(' / ') + '. Not saved.' }));
-    if (!starts(packet, set.packetPrefix)) return results.push(Object.assign(base, { ok: false, bad: 'prefix', error: 'Packet barcode ' + packet + ' does not start with ' + set.packetPrefix.join(' / ') + '. Not saved.' }));
+    const af = matchFormat(awb, set.awbFormats);
+    if (!af) return results.push(Object.assign(base, { ok: false, bad: 'format', error: 'AWB ' + awb + ' is not a valid AWB (misread?). Not saved.' }));
+    if (!matchFormat(packet, set.packetFormats)) return results.push(Object.assign(base, { ok: false, bad: 'format', error: 'Packet barcode ' + packet + ' is not a valid packet barcode (misread?). Not saved.' }));
+    if (af.platform) rec.platform = af.platform;
+    if (af.platform === 'Meesho' && af.courier) rec.courier = af.courier;
     const same = idx.a[A];
     if (same && same.ts === ts && same.row > 0) return results.push(Object.assign(base, { ok: true, row: clean(dispObj(rowAt(sh, same.row), c, same.row)), again: true })); // phone sent it twice
     if (same) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'awb', existing: info(same) }));

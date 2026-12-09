@@ -1,4 +1,4 @@
-/* Dispatch Scan Register – app logic (v20: live upload, live duplicate check, AWB must start with F, packet with B).
+/* Dispatch Scan Register – app logic (v22: exact AWB / packet barcode shapes, auto platform + courier; no waiting after the packet scan; live upload, live duplicate check, AWB must start with F, packet with B).
    Talks to the Google Sheet script in google-sheet-script/Code.gs. */
 (function () {
   'use strict';
@@ -36,8 +36,11 @@
   let used = store.get('used', { a: {}, p: {} });
   used.c = used.c || {}; used.cr = used.cr || {};
   if (used.sv !== NEED_V) used = { a: {}, p: {}, sv: NEED_V, row: 0, gen: '' };      // new list format: load it again
-  let cfg2 = store.get('settings', { meeshoCouriers: ['Valmo', 'Delhivery', 'Shadowfax', 'Xpressbees', 'Ecom Express', 'DTDC'], flipkartCouriers: ['Ekart', 'Delhivery', 'Shadowfax', 'Xpressbees'], uniquePacket: true, awbPrefix: ['F'], packetPrefix: ['B'] });
-  if (!cfg2.awbPrefix) cfg2.awbPrefix = ['F']; if (!cfg2.packetPrefix) cfg2.packetPrefix = ['B'];
+  let cfg2 = store.get('settings', { meeshoCouriers: ['Valmo', 'Delhivery', 'Shadowfax', 'Xpressbees', 'Ecom Express', 'DTDC'], flipkartCouriers: ['Ekart', 'Delhivery', 'Shadowfax', 'Xpressbees'], uniquePacket: true });
+  const DEF_AWB = [{ mask: 'FMPC##########', platform: 'Flipkart' }, { mask: 'FMPP##########', platform: 'Flipkart' }, { mask: 'SF##########@@@', platform: 'Meesho', courier: 'Shadowfax' },
+    { mask: '###############', platform: 'Meesho', courier: 'Xpressbees' }, { mask: '################', platform: 'Meesho', courier: 'Delhivery' }];
+  const DEF_PKT = [{ mask: 'BWTSB#@#########' }, { mask: 'GPNSB#@#########' }, { mask: 'TJHIN@@########' }];
+  if (!cfg2.awbFormats) cfg2.awbFormats = DEF_AWB; if (!cfg2.packetFormats) cfg2.packetFormats = DEF_PKT;
   let courier = store.get('courier', '');
   let step = 1, pendingAwb = '', labelCodes = new Set(), busy = false, online = null;
 
@@ -283,9 +286,13 @@
   const U = c => String(c || '').trim().toUpperCase();
   const usedAwbDay = c => used.a[U(c)] || (queue.find(r => U(r.awb) === U(c)) || {}).date || (todayRows.find(r => U(r.awb) === U(c)) || {}).date || '';
   const usedPktDay = c => used.p[U(c)] || (queue.find(r => U(r.packet) === U(c)) || {}).date || (todayRows.find(r => U(r.packet) === U(c) && r.status !== 'Cancelled') || {}).date || '';
-  const okPrefix = (code, list) => !list || !list.length || list.some(p => U(code).indexOf(U(p)) === 0);
-  const isAwbCode = c => okPrefix(c, cfg2.awbPrefix), isPktCode = c => okPrefix(c, cfg2.packetPrefix);
-  const prefixText = list => (list || []).join(' or ');
+  // Barcode shapes from the Sheet's Settings: # digit, @ capital letter, ? letter or digit
+  const reCache = {};
+  const maskRe = m => reCache[m] || (reCache[m] = new RegExp('^' + m.split('').map(ch => ch === '#' ? '\\d' : ch === '@' ? '[A-Z]' : ch === '?' ? '[A-Z0-9]' : ch.replace(/[.*+^${}()|[\]\\\/-]/g, '\\$&')).join('') + '$'));
+  const matchFmt = (code, list) => !list || !list.length ? { mask: '*' } : list.find(f => maskRe(f.mask).test(String(code || '').trim())) || null;
+  const awbFmt = c => matchFmt(c, cfg2.awbFormats), pktFmt = c => matchFmt(c, cfg2.packetFormats);
+  const isAwbCode = c => !!awbFmt(c), isPktCode = c => !!pktFmt(c);
+  const looksLike = list => [...new Set((list || []).map(f => /^#+$/.test(f.mask) ? f.mask.length + ' digits' : f.mask.match(/^[^#@?]*/)[0] + '…'))].join(', ');
   // Apply a delete / cancel / undo to the phone's list of used codes.
   function applyEvent(ev) {
     if (!ev || !ev.awb) return;
@@ -320,13 +327,15 @@
         }
         if (aDay) { flash('bad', '✗ AWB ' + code + ' already scanned', 'It was dispatched ' + fmtDay(aDay) + '. An AWB can be scanned only once.'); beep(false); pulse(false); return; }
         if (!isAwbCode(code)) {
-          if (isPktCode(code)) flash('bad', '✗ That is a packet barcode', 'Scan the AWB first (it starts with ' + prefixText(cfg2.awbPrefix) + ').');
-          else flash('bad', '✗ Not an AWB: ' + code, 'The AWB must start with ' + prefixText(cfg2.awbPrefix) + '.');
+          if (isPktCode(code)) flash('bad', '✗ That is a packet barcode', 'Scan the AWB on the shipping label first.');
+          else flash('bad', '✗ Not a valid AWB: ' + code, 'Misread or wrong barcode – scan again. AWB looks like ' + looksLike(cfg2.awbFormats) + '.');
           beep(false); pulse(false); return;
         }
         if (pDay || products[code]) { flash('bad', '✗ That is a packet barcode', (pDay ? 'Already used ' + fmtDay(pDay) + '. ' : '') + 'Scan the AWB on the shipping label first.'); beep(false); pulse(false); return; }
         const ord = findOrder(code);
-        if (ord) setPlatform(ord.p); else if (/^FMP/i.test(code)) setPlatform('Flipkart');
+        const af = awbFmt(code);
+        if (ord) setPlatform(ord.p); else if (af && af.platform) setPlatform(af.platform); else if (/^FMP/i.test(code)) setPlatform('Flipkart');
+        if (af && af.platform === 'Meesho' && af.courier && (cfg2.meeshoCouriers || []).includes(af.courier) && courier !== af.courier) { courier = af.courier; store.set('courier', courier); renderCouriers(); }
         if (platform === 'Meesho' && !courier) { flash('warn', 'Pick the delivery partner first', 'Tap Valmo, Delhivery, Shadowfax… at the top, then scan the AWB again.'); $('courierRow').classList.add('need'); beep(false); return; }
         pendingAwb = code; pendingOrder = ord; step = 2;
         labelCodes = new Set(recentCodes()); labelCodes.add(code);
@@ -339,16 +348,16 @@
       } else {
         if (code === pendingAwb) { flash('warn', 'That is the same AWB.', 'Scan the barcode on the packet now.'); beep(false); return; }
         if (!isPktCode(code)) {
-          if (isAwbCode(code)) flash('bad', '✗ That is an AWB, not a packet', 'Scan the packet barcode (it starts with ' + prefixText(cfg2.packetPrefix) + ').');
-          else flash('bad', '✗ Not a packet barcode: ' + code, 'The packet barcode must start with ' + prefixText(cfg2.packetPrefix) + '.');
+          if (isAwbCode(code)) flash('bad', '✗ That is an AWB, not a packet', 'Scan the barcode on the packet.');
+          else flash('bad', '✗ Not a valid packet barcode: ' + code, 'Misread or wrong barcode – scan again. Packet looks like ' + looksLike(cfg2.packetFormats) + '.');
           beep(false); pulse(false); return;
         }
         const aDay2 = usedAwbDay(code);
         if (aDay2) { flash('bad', '✗ That is an AWB, not a packet', 'AWB ' + code + ' was used ' + fmtDay(aDay2) + '. Scan the barcode on the packet.'); beep(false); pulse(false); return; }
         const pDay2 = cfg2.uniquePacket ? usedPktDay(code) : '';
         if (pDay2) { flash('bad', '✗ Packet barcode already used', code + ' was scanned ' + fmtDay(pDay2) + '. Each packet barcode can be used only once.'); beep(false); pulse(false); return; }
-        // the Sheet's answer about this AWB (asked when it was scanned) – wait a moment for it if needed
-        const chk = await waitCheck(pendingAwb, 2500);
+        // the Sheet's answer about this AWB, if it has already come back (never wait – the upload checks again)
+        const chk = (checks[U(pendingAwb)] || {}).res;
         if (chk && chk.awb && chk.awb.used && !used.c[U(pendingAwb)]) {
           const e = chk.awb, a = pendingAwb;
           used.a[U(a)] = e.date || today(); store.set('used', used);
