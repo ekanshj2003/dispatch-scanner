@@ -55,6 +55,10 @@ Camera tips:
 - A **packet barcode** can also be used only once, unless you change it in the Sheet's **Settings** tab: set *Packet barcode used only once* to `NO` if the same barcode is printed on every packet of a product.
 - An AWB can never be used as a packet barcode, and the other way round.
 
+## Meesho packet without a barcode
+
+Scan the Meesho AWB, then tap **Packet has no barcode – save without it** (the dashed button under the message). It is saved with packet `NO BARCODE`. This button shows only for Meesho; the AWB can still be scanned only once.
+
 ## Meesho delivery partner
 
 When **Meesho** is selected, tap the delivery partner under the top bar (Valmo, Delhivery, Shadowfax…) before scanning. The app remembers it until you change it. Edit the list in the Sheet's **Settings** tab. The **Today** tab shows parcels per delivery partner.

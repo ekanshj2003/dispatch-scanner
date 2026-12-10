@@ -1,4 +1,4 @@
-/* Dispatch Scan Register – app logic (v22b: exact AWB / packet barcode shapes, auto platform + courier; no waiting after the packet scan; live upload, live duplicate check, AWB must start with F, packet with B).
+/* Dispatch Scan Register – app logic (v23: Meesho packet without barcode; exact AWB / packet barcode shapes, auto platform + courier; no waiting after the packet scan; live upload, live duplicate check, AWB must start with F, packet with B).
    Talks to the Google Sheet script in google-sheet-script/Code.gs. */
 (function () {
   'use strict';
@@ -7,7 +7,8 @@
   // Flipkart / Meesho order connection is switched off for now. Set to true to bring it back.
   const PORTALS = false;
   const NEED_V = 22;                                   // Code.gs version this app needs
-  const PROTO_V = 20;                                  // oldest Code.gs that still talks the same way
+  const PROTO_V = 20;
+  const NOBC = 'NO BARCODE';                           // Meesho packet without a barcode                                  // oldest Code.gs that still talks the same way
   let sheetV = 0;
   const $ = id => document.getElementById(id);
   const today = () => new Date().toLocaleDateString('en-CA');
@@ -215,6 +216,7 @@
     $('s2').className = 'step ' + (step === 2 ? 'on' : '');
     const v1 = $('v1'); v1.className = 'val' + (pendingAwb ? '' : ' empty'); setText(v1, pendingAwb || 'Scan the courier label');
     const v2 = $('v2'); v2.className = 'val empty'; setText(v2, step === 2 && pendingOrder ? 'Needs: ' + orderLabel(pendingOrder) : 'Then scan the packet');
+    $('noBcBtn').hidden = !(step === 2 && platform === 'Meesho');
     $('pickTitle').textContent = step === 1 ? 'More than one barcode in the box. Tap the AWB:' : 'More than one barcode in the box. Tap the packet barcode:';
   }
   function reset(msg) {
@@ -222,6 +224,7 @@
     if (msg) flash('idle', msg, 'Scan the AWB on the shipping label.');
   }
   $('resetBtn').onclick = () => reset('Reset.');
+  $('noBcBtn').onclick = () => accept(NOBC);
 
   /* ================= orders from Flipkart / Meesho ================= */
   function buildOrders(list) {
@@ -309,7 +312,7 @@
   }
   const knownAwb = c => !!usedAwbDay(c);
   function markUsed(rec) {
-    used.a[U(rec.awb)] = rec.date; used.p[U(rec.packet)] = rec.date; delete used.c[U(rec.awb)]; delete used.cr[U(rec.awb)];
+    used.a[U(rec.awb)] = rec.date; if (rec.packet !== NOBC) used.p[U(rec.packet)] = rec.date; delete used.c[U(rec.awb)]; delete used.cr[U(rec.awb)];
     store.set('used', used);
   }
 
@@ -349,14 +352,16 @@
         beep(true); pulse(true);
       } else {
         if (code === pendingAwb) { flash('warn', 'That is the same AWB.', 'Scan the barcode on the packet now.'); beep(false); return; }
-        if (!isPktCode(code)) {
+        const noBc = code === NOBC;
+        if (noBc && platform !== 'Meesho') { flash('bad', 'Only Meesho packets can be saved without a barcode', 'Scan the barcode on the packet.'); beep(false); return; }
+        if (!noBc && !isPktCode(code)) {
           if (isAwbCode(code)) flash('bad', '✗ That is an AWB, not a packet', 'Scan the barcode on the packet.');
           else flash('bad', '✗ Not a valid packet barcode: ' + code, 'Misread or wrong barcode – scan again. Packet looks like ' + looksLike(cfg2.packetFormats) + '.');
           beep(false); pulse(false); return;
         }
         const aDay2 = usedAwbDay(code);
         if (aDay2) { flash('bad', '✗ That is an AWB, not a packet', 'AWB ' + code + ' was used ' + fmtDay(aDay2) + '. Scan the barcode on the packet.'); beep(false); pulse(false); return; }
-        const pDay2 = cfg2.uniquePacket ? usedPktDay(code) : '';
+        const pDay2 = cfg2.uniquePacket && !noBc ? usedPktDay(code) : '';
         if (pDay2) { flash('bad', '✗ Packet barcode already used', code + ' was scanned ' + fmtDay(pDay2) + '. Each packet barcode can be used only once.'); beep(false); pulse(false); return; }
         // the Sheet's answer about this AWB, if it has already come back (never wait – the upload checks again)
         const chk = (checks[U(pendingAwb)] || {}).res;

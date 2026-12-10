@@ -1,8 +1,9 @@
-/* Dispatch Scan Register – Google Sheet script (v22)
+/* Dispatch Scan Register – Google Sheet script (v23)
    Paste ALL of this into Extensions → Apps Script, Save, run "setup" once,
    then Deploy → Manage deployments → ✏️ → Version: New version → Deploy. */
 
-const V = 22;
+const V = 23;
+const NOBC = 'NO BARCODE';          // Meesho packet without a barcode (allowed on Meesho only)
 const TZ = 'Asia/Kolkata';
 const DISPATCH = 'Dispatch', CANCELLED = 'Cancelled', USERS = 'Users', SETTINGS = 'Settings',
       PRODUCTS = 'Products', MANIFESTS = 'Manifests', CHANGES = 'Changes Log';
@@ -261,7 +262,7 @@ function usedCodes(fromRow, phoneGen) {
     const lo = Math.min(ca, cp, cd), hi = Math.max(ca, cp, cd);
     sh.getRange(start, lo, n - start + 1, hi - lo + 1).getValues().forEach(v => {
       const a = txt(v[ca - lo], 'code').toUpperCase(), p = txt(v[cp - lo], 'code').toUpperCase(), d = txt(v[cd - lo]);
-      if (a) awbs[a] = d; if (p) packets[p] = d;
+      if (a) awbs[a] = d; if (p && p !== NOBC) packets[p] = d;
     });
   }
   const res = { ok: true, v: V, full, row: Math.max(1, n), gen: g, awbs, packets };
@@ -307,7 +308,7 @@ function addScans(recs, me) {
     sh.getRange(2, lo, n - 1, hi - lo + 1).getValues().forEach((v, i) => {
       const a = txt(v[ca - lo], 'code').toUpperCase(), p = txt(v[cp - lo], 'code').toUpperCase();
       if (a) idx.a[a] = { row: i + 2, ts: Number(v[ct - lo]) || 0 };
-      if (p) idx.p[p] = { row: i + 2 };
+      if (p && p !== NOBC) idx.p[p] = { row: i + 2 };
     });
   }
   const info = e => { if (e.o) return e.o; const o = dispObj(rowAt(sh, e.row), c, e.row); return { date: o.date, time: o.time, by: o.by, awb: o.awb, packet: o.packet }; };
@@ -319,15 +320,17 @@ function addScans(recs, me) {
     if (!awb || !packet) return results.push(Object.assign(base, { ok: false, error: 'AWB or packet barcode missing.' }));
     const af = matchFormat(awb, set.awbFormats);
     if (!af) return results.push(Object.assign(base, { ok: false, bad: 'format', error: 'AWB ' + awb + ' is not a valid AWB (misread?). Not saved.' }));
-    if (!matchFormat(packet, set.packetFormats)) return results.push(Object.assign(base, { ok: false, bad: 'format', error: 'Packet barcode ' + packet + ' is not a valid packet barcode (misread?). Not saved.' }));
+    const noBc = packet.toUpperCase() === NOBC;
+    if (noBc && (af.platform || rec.platform) !== 'Meesho') return results.push(Object.assign(base, { ok: false, bad: 'format', error: 'Only Meesho parcels can be saved without a packet barcode. Not saved.' }));
+    if (!noBc && !matchFormat(packet, set.packetFormats)) return results.push(Object.assign(base, { ok: false, bad: 'format', error: 'Packet barcode ' + packet + ' is not a valid packet barcode (misread?). Not saved.' }));
     if (af.platform) rec.platform = af.platform;
     if (af.platform === 'Meesho' && af.courier) rec.courier = af.courier;
     const same = idx.a[A];
     if (same && same.ts === ts && same.row > 0) return results.push(Object.assign(base, { ok: true, row: clean(dispObj(rowAt(sh, same.row), c, same.row)), again: true })); // phone sent it twice
     if (same) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'awb', existing: info(same) }));
     if (idx.p[A]) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'awb-as-packet', existing: info(idx.p[A]) }));
-    if (idx.a[P]) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'packet-as-awb', existing: info(idx.a[P]) }));
-    if (set.uniquePacket && idx.p[P]) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'packet', existing: info(idx.p[P]) }));
+    if (!noBc && idx.a[P]) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'packet-as-awb', existing: info(idx.a[P]) }));
+    if (!noBc && set.uniquePacket && idx.p[P]) return results.push(Object.assign(base, { ok: false, dup: true, kind: 'packet', existing: info(idx.p[P]) }));
     const now = new Date();
     const date = /^\d{4}-\d{2}-\d{2}$/.test(rec.date || '') ? rec.date : Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
     const time = /^\d{2}:\d{2}/.test(rec.time || '') ? rec.time : Utilities.formatDate(now, TZ, 'HH:mm:ss');
@@ -337,7 +340,7 @@ function addScans(recs, me) {
       'Check': wasCx ? 'DISPATCHED AGAIN' : (rec.check || ''), 'Courier': rec.courier || '', 'Status': '' };
     newRows.push(o);
     const just = { date, time, by: me.name, awb, packet };
-    idx.a[A] = { row: -1, ts, o: just }; idx.p[P] = { row: -1, o: just };
+    idx.a[A] = { row: -1, ts, o: just }; if (!noBc) idx.p[P] = { row: -1, o: just };
     results.push(Object.assign(base, { ok: true, row: { date, time, platform: o.Platform, awb, packet, product: o.Product, by: me.name, ts, orderId: o['Order ID'], orderSku: o['Order SKU'], check: o.Check, courier: o.Courier, status: '' } }));
   });
   if (newRows.length) appendObjs(sh, newRows);
@@ -407,7 +410,7 @@ function uncancelScan(awb, ts, me) {
   const o = cxObj(rowAt(x, r), cols(x), r);
   const sh = sheet(DISPATCH);
   if (findIn(sh, 'AWB Number', awb).length) return { ok: false, error: 'AWB ' + awb + ' was already dispatched again. Delete that entry first.' };
-  if (settings().uniquePacket && o.packet && findIn(sh, 'Packet Barcode', o.packet).length) return { ok: false, error: 'Packet ' + o.packet + ' is already used on another parcel.' };
+  if (settings().uniquePacket && o.packet && o.packet.toUpperCase() !== NOBC && findIn(sh, 'Packet Barcode', o.packet).length) return { ok: false, error: 'Packet ' + o.packet + ' is already used on another parcel.' };
   appendObjs(sh, [{ 'Date': o.date, 'Time': o.time, 'Platform': o.platform, 'AWB Number': o.awb, 'Packet Barcode': o.packet, 'Product': o.product || '',
     'Scanned By': o.by, 'Timestamp': o.ts, 'Order ID': o.orderId || '', 'Order SKU': o.orderSku || '', 'Check': o.check || '', 'Courier': o.courier || '', 'Status': '' }]);
   x.deleteRow(r); bumpGen();
