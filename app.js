@@ -1,4 +1,4 @@
-/* Dispatch Scan Register – app logic (v22: exact AWB / packet barcode shapes, auto platform + courier; no waiting after the packet scan; live upload, live duplicate check, AWB must start with F, packet with B).
+/* Dispatch Scan Register – app logic (v22b: exact AWB / packet barcode shapes, auto platform + courier; no waiting after the packet scan; live upload, live duplicate check, AWB must start with F, packet with B).
    Talks to the Google Sheet script in google-sheet-script/Code.gs. */
 (function () {
   'use strict';
@@ -6,7 +6,9 @@
   /* ================= basics ================= */
   // Flipkart / Meesho order connection is switched off for now. Set to true to bring it back.
   const PORTALS = false;
-  const NEED_V = 20;                                   // Code.gs version this app needs
+  const NEED_V = 22;                                   // Code.gs version this app needs
+  const PROTO_V = 20;                                  // oldest Code.gs that still talks the same way
+  let sheetV = 0;
   const $ = id => document.getElementById(id);
   const today = () => new Date().toLocaleDateString('en-CA');
   const dayOffset = n => { const d = new Date(); d.setDate(d.getDate() - n); return d.toLocaleDateString('en-CA'); };
@@ -35,7 +37,7 @@
   // Every AWB / packet code ever saved (code -> date). Kept on the phone so a repeat is blocked instantly.
   let used = store.get('used', { a: {}, p: {} });
   used.c = used.c || {}; used.cr = used.cr || {};
-  if (used.sv !== NEED_V) used = { a: {}, p: {}, sv: NEED_V, row: 0, gen: '' };      // new list format: load it again
+  if (used.sv !== PROTO_V) used = { a: {}, p: {}, sv: PROTO_V, row: 0, gen: '' };      // new list format: load it again
   let cfg2 = store.get('settings', { meeshoCouriers: ['Valmo', 'Delhivery', 'Shadowfax', 'Xpressbees', 'Ecom Express', 'DTDC'], flipkartCouriers: ['Ekart', 'Delhivery', 'Shadowfax', 'Xpressbees'], uniquePacket: true });
   const DEF_AWB = [{ mask: 'FMPC##########', platform: 'Flipkart' }, { mask: 'FMPP##########', platform: 'Flipkart' }, { mask: 'SF##########@@@', platform: 'Meesho', courier: 'Shadowfax' },
     { mask: '###############', platform: 'Meesho', courier: 'Xpressbees' }, { mask: '################', platform: 'Meesho', courier: 'Delhivery' }];
@@ -119,7 +121,7 @@
     try {
       const r = await fetch(u + '?action=ping'); const j = await r.json();
       if (!j.ok || j.app !== 'dispatch-scanner') throw new Error('That link is not the dispatch script.');
-      if (!(j.v >= NEED_V)) throw new Error('The Sheet has an old script (v' + (j.v || '?') + '). Paste the new Code.gs, run setup, and deploy a new version.');
+      if (!(j.v >= PROTO_V)) throw new Error('The Sheet has an old script (v' + (j.v || '?') + '). Paste the new Code.gs, run setup, and deploy a new version.');
       url = u; store.set('url', url);
       $('dMsg').className = 'msg ok'; $('dMsg').textContent = 'Connected. Now log in.';
       $('devDot').className = 'dot on'; $('devState').textContent = 'Device connected to Google Sheet';
@@ -849,14 +851,15 @@
 
   /* ================= loading + sync ================= */
   async function loadSettings() {
-    try { const j = await api('GET', { action: 'settings' }); if (j.settings) { cfg2 = j.settings; store.set('settings', cfg2); renderCouriers(); fillMfCouriers(); } } catch (err) {}
+    try { const j = await api('GET', { action: 'settings' }); if (j.settings) { cfg2 = j.settings; if (!cfg2.awbFormats) { cfg2.awbFormats = DEF_AWB; cfg2.packetFormats = DEF_PKT; oldServer(j.v); } store.set('settings', cfg2); renderCouriers(); fillMfCouriers(); } } catch (err) {}
   }
   let usedLoading = false;
   async function loadUsed() {
     if (usedLoading || !token) return; usedLoading = true;
     try {
       const j = await api('GET', { action: 'used', row: used.row || 0, gen: used.gen || '' });
-      if (!(j.v >= NEED_V)) { oldServer(j.v); return; }
+      if (!(j.v >= PROTO_V)) { oldServer(j.v); return; }
+      if (j.v < NEED_V) oldServer(j.v);
       if (j.full) {
         used.a = {}; used.p = {}; used.c = {}; used.cr = {};
         queue.forEach(r => { used.a[U(r.awb)] = r.date; used.p[U(r.packet)] = r.date; });
@@ -864,12 +867,13 @@
       }
       Object.assign(used.a, j.awbs || {}); Object.assign(used.p, j.packets || {});
       Object.keys(j.awbs || {}).forEach(k => { delete used.c[k]; delete used.cr[k]; });
-      used.row = j.row; used.gen = j.gen; used.sv = NEED_V; store.set('used', used);
+      used.row = j.row; used.gen = j.gen; used.sv = PROTO_V; store.set('used', used);
     } catch (err) {} finally { usedLoading = false; }
   }
   async function checkServer() {
-    try { const r = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=ping'); const j = await r.json(); if (!(j.v >= NEED_V)) oldServer(j.v); else $('oldBox').hidden = true; } catch (e) {}
+    try { const r = await fetch(url + (url.includes('?') ? '&' : '?') + 'action=ping'); const j = await r.json(); sheetV = j.v || 0; showVersions(); if (!(j.v >= NEED_V)) oldServer(j.v); else $('oldBox').hidden = true; } catch (e) {}
   }
+  function showVersions() { setText($('verLine'), 'App v' + NEED_V + ' · Sheet script v' + (sheetV || '?') + (sheetV && sheetV < NEED_V ? ' (old!)' : '')); }
   function oldServer(v) {
     $('oldBox').hidden = false;
     setText($('oldBox'), '⚠ The Google Sheet still has an old script' + (v ? ' (v' + v + ')' : '') + '. Admin: paste the new Code.gs, run setup and deploy a new version. Until then repeats may not be caught.');

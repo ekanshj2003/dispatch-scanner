@@ -1,8 +1,8 @@
-/* Dispatch Scan Register – Google Sheet script (v20)
+/* Dispatch Scan Register – Google Sheet script (v22)
    Paste ALL of this into Extensions → Apps Script, Save, run "setup" once,
    then Deploy → Manage deployments → ✏️ → Version: New version → Deploy. */
 
-const V = 20;
+const V = 22;
 const TZ = 'Asia/Kolkata';
 const DISPATCH = 'Dispatch', CANCELLED = 'Cancelled', USERS = 'Users', SETTINGS = 'Settings',
       PRODUCTS = 'Products', MANIFESTS = 'Manifests', CHANGES = 'Changes Log';
@@ -236,9 +236,10 @@ function cxObj(v, c, rowNo) {
     const val = g(h, k === 'time' ? 'time' : k === 'awb' || k === 'packet' ? 'code' : '');
     if (val || r[k] == null) r[k] = val || r[k] || '';
   });
-  r.ts = Number(c['Timestamp'] ? v[c['Timestamp'] - 1] : 0) || r.ts || 0;
+  r.ts = Number(c['Timestamp'] ? v[c['Timestamp'] - 1] : 0) || Number(c['Scan Timestamp'] ? v[c['Scan Timestamp'] - 1] : 0) || r.ts || 0;
+  if (!r.date) r.date = g('Scanned On'); if (!r.time) r.time = g('Scanned Time', 'time');
   r.platform = r.platform || 'Flipkart';
-  r.status = 'Cancelled'; r.cancelledAt = g('Cancelled At', 'dt'); r.cancelledBy = g('Cancelled By'); r.cancelReason = g('Cancel Reason') || g('Reason');
+  r.status = 'Cancelled'; r.cancelledAt = g('Cancelled At', 'dt') || (g('Cancelled On') ? (g('Cancelled On') + ' ' + g('Cancelled Time', 'time')).trim().slice(0, 16) : ''); r.cancelledBy = g('Cancelled By'); r.cancelReason = g('Cancel Reason') || g('Reason');
   r.rowNo = rowNo;
   return r;
 }
